@@ -4,9 +4,22 @@ Save a podcast episode’s transcript as Markdown, plain text, SRT subtitles or 
 
 ## Public transcripts
 
-The tool reads the episode title, show and release date from Spotify’s public embed, then looks up the show’s RSS feed via Apple Podcasts. It checks the show title and requires one RSS episode with the same title and UTC publication date. The publisher must provide a WebVTT or SRT file in a [podcast transcript tag](https://podcasting2.org/docs/podcast-namespace/tags/transcript). Some shows only offer a transcript inside Spotify.
+The tool reads the episode title, show and release date from Spotify’s public embed, then looks up the show’s RSS feed via Apple Podcasts. It checks the show title and requires one RSS episode with the same title and UTC publication date. The tool looks for WebVTT or SRT captions in a [podcast transcript tag](https://podcasting2.org/docs/podcast-namespace/tags/transcript). Some shows only offer a transcript inside Spotify.
 
-The CLI and double-click launchers use this path first. If you already have a login configured, the existing Spotify fetcher can serve as a fallback. The public feed never receives your Spotify credentials. A failed interactive login still lets you continue with public captions.
+The CLI and double-click launchers try publisher captions first, then local transcription if configured. If you already have a login configured, the existing Spotify fetcher can serve as a fallback. The public feed never receives your Spotify credentials. A failed interactive login still lets you continue with public captions.
+
+## Local transcription on Apple Silicon
+
+If an episode has public audio and no usable publisher captions, the fetcher can generate timed text locally with MLX Whisper. For a one-time setup with Homebrew and uv, run:
+
+```sh
+brew install ffmpeg
+uv tool install mlx-whisper --python 3.12
+uv tool update-shell
+uvx --from huggingface_hub hf download mlx-community/whisper-large-v3-turbo
+```
+
+Open a new terminal and run the usual episode command. The speech engine and its roughly 1.6 GB model are optional. The fetcher checks the Hugging Face cache or a local model directory supplied via `SPOTIFY_TRANSCRIPT_MLX_MODEL`. It downloads the show's public RSS audio to a temporary directory and runs recognition offline. The temporary audio is removed after processing. Generated files have `(local transcription)` in the filename. Check names and technical terms against the audio. Use `--captions-only` to skip recognition. [MLX Whisper](https://pypi.org/project/mlx-whisper/) · [Model](https://huggingface.co/mlx-community/whisper-large-v3-turbo)
 
 ## Quick start (double-click)
 

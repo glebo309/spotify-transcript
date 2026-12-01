@@ -22,10 +22,13 @@ import hashlib
 import hmac
 import html
 import http.cookiejar
+import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -33,6 +36,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import wave
 
 from urllib.parse import urlencode, urljoin, urlsplit
 import xml.etree.ElementTree as ET
@@ -355,7 +359,85 @@ def caption_sections(data):
     return sections
 
 
-def from_feed(meta, feed_url=None, guid=None):
+def public_audio_url(url):
+    """Each enclosure request, including redirects, must target a public web host."""
+    target = urlsplit(url)
+    if target.scheme not in ("http", "https") or not target.hostname or target.username or target.password:
+        raise PublisherError("The feed enclosure must be a public HTTP(S) audio URL.")
+    addresses = socket.getaddrinfo(target.hostname, target.port, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(info[4][0]).is_global for info in addresses):
+        raise PublisherError("The audio enclosure points to a non-public address.")
+
+
+class AudioRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        public_audio_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_audio(url, path):
+    limit = 1024 ** 3
+    public_audio_url(url)
+    opener = urllib.request.build_opener(AudioRedirect)
+    request = urllib.request.Request(url, headers={"User-Agent": "SpotifyTranscriptFetcher/1.1"})
+    with opener.open(request, timeout=60) as response, open(path, "wb") as output:
+        length = response.headers.get("Content-Length")
+        if length is not None and int(length) > limit:
+            raise PublisherError("The audio enclosure exceeds 1 GiB.")
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            if output.tell() + len(chunk) > limit:
+                raise PublisherError("The audio enclosure exceeds 1 GiB.")
+            output.write(chunk)
+        if not output.tell() or (length is not None and output.tell() != int(length)):
+            raise PublisherError("The audio download is empty or incomplete.")
+
+
+def local_model():
+    explicit = os.environ.get("SPOTIFY_TRANSCRIPT_MLX_MODEL")
+    if explicit:
+        path = Path(explicit).expanduser()
+    else:
+        base = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+        cache = Path(os.environ.get("HF_HUB_CACHE") or os.path.join(base, "hub"))
+        model = cache / "models--mlx-community--whisper-large-v3-turbo"
+        try:
+            revision = (model / "refs" / "main").read_text().strip()
+        except OSError:
+            return None
+        path = model / "snapshots" / revision
+    if (path / "config.json").is_file() and any(path.glob("*.safetensors")):
+        return path.resolve()
+    return None
+
+
+def local_transcription(audio_url):
+    engine, ffmpeg, model = shutil.which("mlx_whisper"), shutil.which("ffmpeg"), local_model()
+    if not all((engine, ffmpeg, model)):
+        return None
+    print("No publisher captions. Transcribing public audio locally with mlx-whisper.", file=sys.stderr, flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="spotify-transcript-") as folder:
+            audio, wav = Path(folder) / "audio", Path(folder) / "audio.wav"
+            download_audio(audio_url, audio)
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                            "-format_whitelist", "mp3,mov,aac,ogg,flac,wav,matroska,webm",
+                            "-i", str(audio), "-vn", "-ac", "1", "-ar", "16000", str(wav)], check=True)
+            with wave.open(str(wav), "rb") as pcm:
+                duration_ms = round(pcm.getnframes() * 1000 / pcm.getframerate())
+            subprocess.run([engine, str(wav), "--model", str(model), "--output-dir", folder,
+                            "--output-name", "local", "--output-format", "srt", "--verbose", "False",
+                            "--condition-on-previous-text", "False"], check=True,
+                           env=dict(os.environ, HF_HUB_OFFLINE="1"))
+            cues = caption_sections((Path(folder) / "local.srt").read_bytes())
+    except (OSError, ValueError, EOFError, wave.Error, subprocess.CalledProcessError) as exc:
+        raise SpotifyError("Could not transcribe the publisher audio locally: {}".format(exc)) from exc
+    return {"source": audio_url, "generatedBy": "mlx-whisper", "durationMs": duration_ms, "section": cues}
+
+
+def from_feed(meta, feed_url=None, guid=None, captions_only=False):
     if not guid and not all(meta.get(key) for key in ("show", "name", "release_date")):
         raise PublisherError("Spotify episode metadata unavailable. Use --feed URL --episode-guid GUID.")
     url = feed_url or discover_feed(meta["show"])
@@ -391,6 +473,15 @@ def from_feed(meta, feed_url=None, guid=None):
             last_error = exc
             continue
         return {"section": sections, "source": source, "language": tag.get("language") or channel.findtext("language")}, metadata
+    if not captions_only:
+        for enclosure in episode.findall("enclosure"):
+            if enclosure.get("type", "").lower().startswith("audio/") and enclosure.get("url"):
+                generated = local_transcription(urljoin(url, enclosure.get("url")))
+                if generated:
+                    metadata["duration_ms"] = generated.get("durationMs")
+                    return generated, metadata
+                metadata["needs_local_engine"] = True
+                break
     if last_error:
         raise PublisherError("Could not read the published subtitles: {}".format(last_error))
     return None, metadata
@@ -474,7 +565,8 @@ def render_md(tr, meta, ep_id, timestamps):
         out.append("**Date:** " + meta["release_date"])
     if meta.get("duration_ms"):
         out.append("**Duration:** " + fmt_clock(meta["duration_ms"]))
-    credit = ("Publisher transcript: " + tr["source"] if tr.get("source") else
+    credit = ("Transcribed locally with mlx-whisper from publisher audio: " + tr["source"] if tr.get("generatedBy") else
+              "Publisher transcript: " + tr["source"] if tr.get("source") else
               "Transcript generated automatically by Spotify. Accuracy may vary.")
     out += ["**URL:** " + url, "", credit, "", "---", ""]
     for item in paragraphs(tr):
@@ -494,6 +586,8 @@ def render_txt(tr, meta, ep_id, timestamps):
     show = meta.get("show") or tr.get("showName") or ""
     url = "https://open.spotify.com/episode/" + ep_id if ep_id else tr["source"]
     out = [title, (show + " | " if show else "") + url, ""]
+    if tr.get("generatedBy"):
+        out += ["Transcribed locally with mlx-whisper from publisher audio: " + tr["source"], ""]
     for item in paragraphs(tr):
         if item[0] == "chapter":
             out += ["", item[1].upper(), ""]
@@ -564,16 +658,18 @@ def spotify_transcript(ep_id, sp_dc, cache):
     return tr
 
 
-def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache, feed=None, guid=None):
+def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache, feed=None, guid=None, captions_only=False):
     ep_id = None if guid else parse_episode_id(ep_input)
     meta = fetch_episode_meta(ep_id) if ep_id else {}
     try:
-        tr, meta = from_feed(meta, feed, guid)
+        tr, meta = from_feed(meta, feed, guid, captions_only)
     except PublisherError as exc:
         if feed or not sp_dc:
             raise SpotifyError(str(exc)) from exc
         tr = None
     reason = "No WebVTT or SRT transcript is published in this episode's RSS entry"
+    if meta.get("needs_local_engine"):
+        reason += ". For local transcription on Apple Silicon, install ffmpeg and mlx-whisper and cache its model (see README)."
     if tr is None and sp_dc and not feed:
         tr = spotify_transcript(ep_id, sp_dc, cache)
         reason = "No transcript available from the publisher or Spotify"
@@ -586,7 +682,10 @@ def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache, feed=None, g
         content = json.dumps(tr, ensure_ascii=False, indent=1)
     else:
         content = RENDERERS[fmt](tr, meta, ep_id, timestamps)
-    fname = sanitize_filename((show + " - " if show else "") + title) + "." + fmt
+    stem = sanitize_filename((show + " - " if show else "") + title)
+    if tr.get("generatedBy"):
+        stem += " (local transcription)"
+    fname = stem + "." + fmt
     path = unique_path(os.path.join(out_dir, fname))
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -696,7 +795,7 @@ def run_interactive(args):
     failures = 0
     for link in links:
         try:
-            r = fetch_episode(link, sp_dc, out_dir, fmt, timestamps, cache, feed=args.feed)
+            r = fetch_episode(link, sp_dc, out_dir, fmt, timestamps, cache, feed=args.feed, captions_only=args.captions_only)
         except SpotifyError as e:
             failures += 1
             print("FAILED  {}\n        {}".format(link, e))
@@ -727,6 +826,7 @@ def main(argv=None):
     ap.add_argument("-o", "--out", help="output folder (default: ~/Downloads, or the remembered folder)")
     ap.add_argument("-f", "--format", choices=FORMATS, help="md (default), txt, srt or json")
     ap.add_argument("-t", "--timestamps", action="store_true", help="prefix paragraphs with [m:ss] (md/txt)")
+    ap.add_argument("--captions-only", action="store_true", help="skip local speech transcription")
     ap.add_argument("--feed", help="publisher RSS URL (otherwise discover the show via Apple Podcasts)")
     ap.add_argument("--episode-guid", help="select this exact RSS item GUID with --feed instead of a Spotify link")
     ap.add_argument("--cookie", help="sp_dc cookie value (otherwise the remembered one is used)")
@@ -775,7 +875,7 @@ def main(argv=None):
     rc = 0
     for link in args.episodes or [args.episode_guid]:
         try:
-            r = fetch_episode(link, sp_dc, out_dir, fmt, args.timestamps, cache, args.feed, args.episode_guid)
+            r = fetch_episode(link, sp_dc, out_dir, fmt, args.timestamps, cache, args.feed, args.episode_guid, args.captions_only)
         except SpotifyError as e:
             print("ERROR: {}: {}".format(link, e), file=sys.stderr)
             rc = 1

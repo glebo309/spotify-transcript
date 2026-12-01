@@ -118,3 +118,82 @@ class PublisherTests(unittest.TestCase):
         run = subprocess.run([sys.executable, "-I", str(script), "--version"], cwd=self.out,
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_public_audio_uses_local_engine_only_after_captions(self):
+        audio = "https://publisher.example/episode.mp3"
+        enclosure = '<enclosure type="audio/mpeg" url="{}"/>'.format(audio)
+        with patch.object(st, "local_transcription", create=True) as local:
+            self.rss = feed(ITEM.replace("</item>", enclosure + "</item>"))
+            self.assertEqual(st.main([EP, "-o", str(self.out)]), 0)
+            local.assert_not_called()
+            self.rss = self.rss.replace("text/vtt", "text/html")
+            local.return_value = {"section": st.caption_sections(self.captions.encode()),
+                                  "source": audio, "generatedBy": "mlx-whisper"}
+            self.assertEqual(st.main([EP, "-o", str(self.out)]), 0)
+            local.assert_called_once_with(audio)
+        generated = next(self.out.glob("*local transcription*.md")).read_text()
+        self.assertIn("Transcribed locally", generated)
+        self.assertIn(audio, generated)
+        self.assertNotIn("Publisher transcript:", generated)
+
+    def test_captions_only_skips_audio(self):
+        enclosure = '<enclosure type="audio/mpeg" url="https://publisher.example/episode.mp3"/>'
+        self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>", enclosure + "</item>"))
+        with patch.object(st, "local_transcription", create=True, side_effect=AssertionError("unexpected engine")):
+            self.assertEqual(st.main([EP, "--captions-only", "-o", str(self.out)]), 2)
+
+    def test_missing_local_model_names_the_optional_setup(self):
+        self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>",
+                        '<enclosure type="audio/mpeg" url="https://publisher.example/podcast.mp3"/></item>'))
+        with patch.object(st, "local_model", return_value=None), patch.object(st, "download_audio") as download:
+            result = st.fetch_episode(EP, None, str(self.out), "md", False, {})
+        self.assertFalse(result["ok"])
+        self.assertIn("mlx-whisper", result["reason"])
+        download.assert_not_called()
+
+    def test_generated_text_and_json_explain_origin(self):
+        enclosure = '<enclosure type="audio/mpeg" url="https://publisher.example/episode.mp3"/>'
+        self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>", enclosure + "</item>"))
+        generated = {"section": st.caption_sections(self.captions.encode()),
+                     "source": "https://publisher.example/episode.mp3", "generatedBy": "mlx-whisper"}
+        with patch.object(st, "local_transcription", return_value=generated):
+            for fmt in ("txt", "srt", "json"):
+                self.assertEqual(st.main([EP, "-o", str(self.out), "-f", fmt]), 0)
+        self.assertIn("Transcribed locally", next(self.out.glob("*local transcription*.txt")).read_text())
+        self.assertIn("00:00:00,400 --> 00:00:01,560", next(self.out.glob("*local transcription*.srt")).read_text())
+        data = json.loads(next(self.out.glob("*local transcription*.json")).read_text())
+        self.assertEqual(data["generatedBy"], "mlx-whisper")
+        self.assertEqual(data["source"], generated["source"])
+
+    def test_audio_enclosure_and_redirect_require_public_web_hosts(self):
+        with self.assertRaises(st.PublisherError):
+            st.public_audio_url("file:///etc/hosts")
+        with self.assertRaises(st.PublisherError):
+            st.AudioRedirect().redirect_request(None, None, 302, "", {}, "http://127.0.0.1/audio")
+
+    def test_local_engine_error_reaches_existing_users_with_saved_login(self):
+        self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>",
+                        '<enclosure type="audio/mpeg" url="https://publisher.example/podcast.mp3"/></item>'))
+        with patch.object(st, "download_audio", side_effect=OSError("Audio server unavailable")), \
+             patch.object(st, "local_model", return_value=self.out), patch("shutil.which", return_value="/bin/false"):
+            with self.assertRaisesRegex(st.SpotifyError, "Audio server unavailable"):
+                st.fetch_episode(EP, "saved", str(self.out), "md", False, {})
+
+    def test_local_duration_uses_decoded_audio_including_trailing_silence(self):
+        import wave
+        audio = '<enclosure type="audio/mpeg" url="https://publisher.example/episode.mp3"/>'
+        self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>", audio + "</item>"))
+        def run(args, **kwargs):
+            if args[0] == "ffmpeg":
+                with wave.open(args[-1], "wb") as wav:
+                    wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                    wav.writeframes(bytes(2 * 16000 * 8))
+            else:
+                folder = Path(args[args.index("--output-dir") + 1])
+                (folder / "local.srt").write_text("1\n00:00:00,000 --> 00:00:05,000\nSome words.\n")
+        with patch.object(st, "fetch_episode_meta", return_value=dict(META, duration_ms=99000)), \
+             patch.object(st, "download_audio"), patch.object(st, "local_model", return_value=self.out), \
+             patch("shutil.which", side_effect=lambda exe: exe), patch("subprocess.run", side_effect=run):
+            result = st.fetch_episode(EP, None, str(self.out), "md", False, {})
+        self.assertEqual(result["duration"], "0:08")
+        self.assertIn("**Duration:** 0:08", Path(result["path"]).read_text())
