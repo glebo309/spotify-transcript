@@ -91,3 +91,10 @@ class TranscriptViewTests(unittest.TestCase):
         self.assertEqual(read_transcript(self.page, EPISODE)["cues"],
                          [{"startMs": 165000, "text": "Words on another line."},
                           {"startMs": 182000, "text": "End of this example."}])
+
+    def test_episode_information_tab_waits_for_rendered_transcript_rows(self):
+        self.show("""<div role="tablist" aria-label="Episode information">
+          <button role="tab" aria-controls="transcript-panel"
+            onclick="document.querySelector('[role=tabpanel]').hidden=false;setTimeout(()=>{document.getElementById('words').innerHTML='<div><span dir=auto>Opening.</span></div><div><span dir=auto>Closing.</span></div>'},150)">Transcript</button>
+          </div><div role="tabpanel" aria-label="Transcript" id="transcript-panel" hidden><div id="words"><p aria-hidden="true"></p></div></div>""")
+        self.assertEqual(read_transcript(self.page, EPISODE)["cues"], [{"text": "Opening."}, {"text": "Closing."}])

@@ -51,6 +51,39 @@ def read_transcript(page, episode_id):
     if show.count():
         result["show"] = show.inner_text().strip()
 
+    # Spotify loads these tabs after the public episode header has rendered.
+    tab = episode.get_by_role("tab", name="Transcript", exact=True)
+    try:
+        tab.first.wait_for(state="visible", timeout=2500)
+    except WaitTimeout:
+        pass
+    if tab.count() and tab.first.is_visible():
+        tab.first.click()
+        contents = page.get_by_role("tabpanel", name="Transcript", exact=True)
+        sentences = contents.locator('span[dir="auto"]')
+        try:
+            sentences.first.wait_for(state="attached", timeout=10000)
+        except WaitTimeout as exc:
+            raise TranscriptUnavailable("Spotify opened the transcript tab but did not display its sentences.") from exc
+        # Offscreen rows can have content-visibility:auto. Scroll to skipped text
+        # as a reader would, and fail if any rendered sentence cannot be read.
+        lines = sentences.evaluate_all("""async rows => {
+            const lines = [];
+            for (const row of rows) {
+                if (!row.checkVisibility({contentVisibilityAuto:true}) || !row.innerText.trim()) {
+                    row.scrollIntoView({block:'center', behavior:'instant'});
+                    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+                }
+                lines.push(row.checkVisibility({visibilityProperty:true, contentVisibilityAuto:true})
+                           ? row.innerText.trim() : '');
+            }
+            return lines;
+        }""")
+        if not lines or not all(lines):
+            raise TranscriptUnavailable("Spotify displayed only part of the episode transcript.")
+        result["cues"] = [{"text": line} for line in lines]
+        return result
+
     panel = _panel(episode)
     if panel is None:
         control = episode.get_by_role("button", name=_NAME).first

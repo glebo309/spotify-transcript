@@ -20,8 +20,8 @@ _ACCOUNT = ('[data-testid="user-widget-link"], [data-testid="user-widget-avatar"
 _VISIBLE_STATE = """([account, login]) => {
     const visible = selector => Array.from(document.querySelectorAll(selector))
         .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-    if (visible(login)) return 'signed_out';
     if (visible(account)) return 'signed_in';
+    if (visible(login)) return 'signed_out';
     return false;
 }"""
 
@@ -39,7 +39,15 @@ def _account_state(page, timeout=15000):
     except WaitTimeout:
         return "unknown"
     try:
-        return handle.json_value()
+        state = handle.json_value()
+        if state == "signed_out":
+            # The public player header can briefly offer login during hydration.
+            try:
+                page.locator(_ACCOUNT).filter(visible=True).first.wait_for(timeout=2500)
+                return "signed_in"
+            except WaitTimeout:
+                pass
+        return state
     finally:
         handle.dispose()
 
@@ -68,11 +76,11 @@ def _interactive_login(context, page):
 
     print("Sign in to Spotify in the browser window. The fetcher will continue automatically.",
           file=sys.stderr, flush=True)
+    page.bring_to_front()
     if urlsplit(page.url).hostname == "open.spotify.com":
         control = page.locator(_LOGIN).filter(visible=True).first
         control.click(timeout=10000)
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
+    while True:
         pages = context.pages
         if not pages:
             raise BrowserError("The sign-in window was closed. Run the command again to sign in.")
@@ -87,7 +95,6 @@ def _interactive_login(context, page):
                         continue
                     raise
         time.sleep(0.4)
-    raise BrowserError("Spotify sign-in timed out. Run the command again when you are ready.")
 
 
 def _fetch(driver, profile, episode_id, force_login=False):

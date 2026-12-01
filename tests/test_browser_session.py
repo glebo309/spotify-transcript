@@ -50,6 +50,19 @@ class BrowserSessionTests(unittest.TestCase):
             self.run_session(["unknown"])
         self.assertEqual(self.modes, [True])
 
+    def test_visible_login_remains_available_until_user_finishes(self):
+        try:
+            import playwright.sync_api
+        except ImportError:
+            self.skipTest("requires Playwright")
+        login = Mock(url="https://accounts.spotify.com/en/login")
+        player = Mock(url="https://open.spotify.com/")
+        context = Mock(pages=[player])
+        with patch.object(browser.time, "monotonic", side_effect=[0, 601]), \
+                patch.object(browser, "_account_state", return_value="signed_in"):
+            browser._interactive_login(context, login)
+        login.bring_to_front.assert_called_once()
+
     def test_failed_persistence_does_not_repeat_login(self):
         with self.assertRaises(browser.BrowserError):
             self.run_session(["signed_out", "signed_out"])
