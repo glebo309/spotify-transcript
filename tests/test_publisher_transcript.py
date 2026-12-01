@@ -49,7 +49,6 @@ class PublisherTests(unittest.TestCase):
         self.enter(patch.object(st, "CONFIG_FILE", str(self.out / "prefs.json")))
         self.enter(patch.object(st, "CACHE_FILE", str(self.out / "cache.json")))
         self.enter(patch.dict("os.environ", {"SPOTIFY_SP_DC": ""}))
-        self.enter(patch.object(st, "get_token", side_effect=AssertionError("unexpected login")))
 
     def enter(self, patcher):
         self.addCleanup(patcher.stop)
@@ -57,7 +56,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_normal_spotify_url_no_login_preserves_caption_boundaries(self):
         with patch("builtins.print"):
-            self.assertEqual(st.main(["https://open.spotify.com/episode/" + EP, "-o", str(self.out), "-f", "srt"]), 0)
+            self.assertEqual(st.main(["--publisher", "https://open.spotify.com/episode/" + EP, "-o", str(self.out), "-f", "srt"]), 0)
         srt = (self.out / "My show - Episode one.srt").read_text()
         self.assertIn("00:00:00,400 --> 00:00:01,560\nHost: Hello & welcome.", srt)
         self.assertIn("00:00:05,000 --> 00:00:06,200", srt)
@@ -74,22 +73,14 @@ class PublisherTests(unittest.TestCase):
         for items in (ITEM.replace("30 Nov", "29 Nov"), ITEM + ITEM.replace("first", "second")):
             with self.subTest(items=items):
                 self.rss = feed(items)
-                self.assertNotEqual(st.main([EP, "--feed", FEED, "-o", str(self.out)]), 0)
+                self.assertNotEqual(st.main(["--publisher", EP, "--feed", FEED, "-o", str(self.out)]), 0)
                 self.assertNotIn(VTT, self.calls)
                 self.assertFalse(list(self.out.glob("*.md")))
 
     def test_interactive_without_credentials(self):
         with patch("builtins.input", side_effect=[EP, "", str(self.out), "md", "n", ""]), patch("builtins.print"):
-            self.assertEqual(st.main([]), 0)
+            self.assertEqual(st.main(["--publisher"]), 0)
         self.assertTrue((self.out / "My show - Episode one.md").exists())
-
-    def test_rejected_interactive_login_can_still_get_publisher_transcript(self):
-        with patch.object(st, "interactive_login", return_value="rejected"), \
-             patch.object(st, "get_token", side_effect=st.SpotifyError("HTTP 401")), \
-             patch("builtins.input", side_effect=[EP, "", str(self.out), "md", "n", ""]), patch("builtins.print"):
-            self.assertEqual(st.main(["--login"]), 0)
-        self.assertTrue((self.out / "My show - Episode one.md").exists())
-        self.assertNotIn("sp_dc", json.loads((self.out / "prefs.json").read_text()))
 
     def test_missing_subtitles_is_a_skip(self):
         self.rss = feed(ITEM.replace('type="text/vtt"', 'type="text/html"'))
@@ -99,17 +90,17 @@ class PublisherTests(unittest.TestCase):
     def test_srt_bom_and_crlf(self):
         self.rss = self.rss.replace("text/vtt", "application/x-subrip")
         self.captions = "\ufeff1\r\n00:00:01,100 --> 00:00:01,810\r\nFirst.\r\n"
-        self.assertEqual(st.main([EP, "-o", str(self.out), "-f", "srt"]), 0)
+        self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out), "-f", "srt"]), 0)
         self.assertIn("00:00:01,100 --> 00:00:01,810", next(self.out.glob("*.srt")).read_text())
 
     def test_empty_first_file_tries_alternative_and_all_empty_returns_error(self):
         self.rss = feed(ITEM.replace("</item>", '<podcast:transcript type="text/vtt" url="'
                                     + VTT + '?backup" /></item>'))
         self.alternate, self.captions = self.captions.replace("\n\n1\n", "\n\n\n1\n"), "   \n"
-        self.assertEqual(st.main([EP, "-o", str(self.out)]), 0)
+        self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out)]), 0)
         self.assertTrue(next(self.out.glob("*.md")).exists())
         self.alternate = ""
-        self.assertEqual(st.main([EP, "-o", str(self.out)]), 1)
+        self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out)]), 1)
         self.assertEqual(len(list(self.out.glob("*.md"))), 1)
 
     def test_standalone_script(self):
@@ -124,12 +115,12 @@ class PublisherTests(unittest.TestCase):
         enclosure = '<enclosure type="audio/mpeg" url="{}"/>'.format(audio)
         with patch.object(st, "local_transcription", create=True) as local:
             self.rss = feed(ITEM.replace("</item>", enclosure + "</item>"))
-            self.assertEqual(st.main([EP, "-o", str(self.out)]), 0)
+            self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out)]), 0)
             local.assert_not_called()
             self.rss = self.rss.replace("text/vtt", "text/html")
             local.return_value = {"section": st.caption_sections(self.captions.encode()),
                                   "source": audio, "generatedBy": "mlx-whisper"}
-            self.assertEqual(st.main([EP, "-o", str(self.out)]), 0)
+            self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out)]), 0)
             local.assert_called_once_with(audio)
         generated = next(self.out.glob("*local transcription*.md")).read_text()
         self.assertIn("Transcribed locally", generated)
@@ -140,13 +131,13 @@ class PublisherTests(unittest.TestCase):
         enclosure = '<enclosure type="audio/mpeg" url="https://publisher.example/episode.mp3"/>'
         self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>", enclosure + "</item>"))
         with patch.object(st, "local_transcription", create=True, side_effect=AssertionError("unexpected engine")):
-            self.assertEqual(st.main([EP, "--captions-only", "-o", str(self.out)]), 2)
+            self.assertEqual(st.main(["--publisher", EP, "--captions-only", "-o", str(self.out)]), 2)
 
     def test_missing_local_model_names_the_optional_setup(self):
         self.rss = feed(ITEM.replace("text/vtt", "text/html").replace("</item>",
                         '<enclosure type="audio/mpeg" url="https://publisher.example/podcast.mp3"/></item>'))
         with patch.object(st, "local_model", return_value=None), patch.object(st, "download_audio") as download:
-            result = st.fetch_episode(EP, None, str(self.out), "md", False, {})
+            result = st.fetch_episode(EP, str(self.out), "md", False, publisher=True)
         self.assertFalse(result["ok"])
         self.assertIn("mlx-whisper", result["reason"])
         download.assert_not_called()
@@ -158,7 +149,7 @@ class PublisherTests(unittest.TestCase):
                      "source": "https://publisher.example/episode.mp3", "generatedBy": "mlx-whisper"}
         with patch.object(st, "local_transcription", return_value=generated):
             for fmt in ("txt", "srt", "json"):
-                self.assertEqual(st.main([EP, "-o", str(self.out), "-f", fmt]), 0)
+                self.assertEqual(st.main(["--publisher", EP, "-o", str(self.out), "-f", fmt]), 0)
         self.assertIn("Transcribed locally", next(self.out.glob("*local transcription*.txt")).read_text())
         self.assertIn("00:00:00,400 --> 00:00:01,560", next(self.out.glob("*local transcription*.srt")).read_text())
         data = json.loads(next(self.out.glob("*local transcription*.json")).read_text())
@@ -177,7 +168,7 @@ class PublisherTests(unittest.TestCase):
         with patch.object(st, "download_audio", side_effect=OSError("Audio server unavailable")), \
              patch.object(st, "local_model", return_value=self.out), patch("shutil.which", return_value="/bin/false"):
             with self.assertRaisesRegex(st.SpotifyError, "Audio server unavailable"):
-                st.fetch_episode(EP, "saved", str(self.out), "md", False, {})
+                st.fetch_episode(EP, str(self.out), "md", False, publisher=True)
 
     def test_local_duration_uses_decoded_audio_including_trailing_silence(self):
         import wave
@@ -194,6 +185,6 @@ class PublisherTests(unittest.TestCase):
         with patch.object(st, "fetch_episode_meta", return_value=dict(META, duration_ms=99000)), \
              patch.object(st, "download_audio"), patch.object(st, "local_model", return_value=self.out), \
              patch("shutil.which", side_effect=lambda exe: exe), patch("subprocess.run", side_effect=run):
-            result = st.fetch_episode(EP, None, str(self.out), "md", False, {})
+            result = st.fetch_episode(EP, str(self.out), "md", False, publisher=True)
         self.assertEqual(result["duration"], "0:08")
         self.assertIn("**Duration:** 0:08", Path(result["path"]).read_text())

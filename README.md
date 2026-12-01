@@ -1,16 +1,43 @@
 # Spotify Transcript Fetcher
 
-Save a podcast episode’s transcript as Markdown, plain text, SRT subtitles or JSON. Paste a Spotify episode link to find captions published by the show in its public RSS feed. This works without a Spotify account on macOS, Windows and Linux with Python 3.8 or newer. Use the standalone `spotify_transcript.py` file or download the repository ZIP for a double-click launcher. The tool uses the standard library.
+Save a transcript displayed in Spotify’s web player as Markdown, plain text, JSON or timed subtitles. On the first run a browser opens for you to sign in to Spotify. The fetcher then reopens the same browser profile headlessly and visits the episode. Later runs stay headless while Spotify recognizes the session. When Spotify shows its login screen again, the fetcher opens a window for you to renew the session.
 
-## Public transcripts
+## Setup
 
-The tool reads the episode title, show and release date from Spotify’s public embed, then looks up the show’s RSS feed via Apple Podcasts. It checks the show title and requires one RSS episode with the same title and UTC publication date. The tool looks for WebVTT or SRT captions in a [podcast transcript tag](https://podcasting2.org/docs/podcast-namespace/tags/transcript). Some shows only offer a transcript inside Spotify.
+Download and unpack the full repository. Install Playwright into the same Python environment you use for the fetcher. Google Chrome is supported. If Chrome is absent, install Chromium with the second command.
 
-The CLI and double-click launchers try publisher captions first, then local transcription if configured. If you already have a login configured, the existing Spotify fetcher can serve as a fallback. The public feed never receives your Spotify credentials. A failed interactive login still lets you continue with public captions.
+```sh
+python3 -m pip install "playwright>=1.51"
+python3 -m playwright install chromium
+```
 
-## Local transcription on Apple Silicon
+Run the script with a Spotify episode link or double-click the launcher for your system to choose links, an output folder and a format.
 
-If an episode has public audio and no usable publisher captions, the fetcher can generate timed text locally with MLX Whisper. For a one-time setup with Homebrew and uv, run:
+```sh
+python3 spotify_transcript.py EPISODE_URL
+python3 spotify_transcript.py EPISODE_URL -o ~/Downloads -f txt
+python3 spotify_transcript.py --login EPISODE_URL
+```
+
+Sign in through Spotify’s own page using the browser window the fetcher opens. Its browser profile lives in `~/.config/spotify-transcript/browser-profile`, independently of your everyday browser. The browser retains the session. The fetcher does not ask for a password, copy cookies from other profiles, or export authentication tokens. To remove this session from the computer, close the fetcher and remove its dedicated profile directory. `--forget` clears the fetcher’s output preferences and legacy token cache.
+
+## Spotify episode access
+
+Use the Spotify account that has access to the episode. The fetcher looks for transcript controls and text displayed on that episode’s web page. Subscription access allows playback where Spotify supports it. Transcript availability also depends on the episode, account and player. A missing transcript returns exit code 2. A connection or sign-in error returns 1. Spotify documents listener transcript availability in its mobile app. [Spotify transcript guide](https://support.spotify.com/us/creators/article/managing-episode-transcripts-on-spotify/)
+
+Markdown, text and JSON can represent untimed text. Use `-t` for available timestamps. SRT requires a displayed start and end time for each cue. Output goes to Downloads by default.
+
+## Optional publisher mode
+
+Use `--publisher` to look up public captions in the show’s RSS feed. This mode works with a standalone copy of `spotify_transcript.py` and Python’s standard library. It can use Apple Podcasts to discover the feed or accept an explicit feed URL and episode GUID.
+
+```sh
+python3 spotify_transcript.py EPISODE_URL --publisher
+python3 spotify_transcript.py EPISODE_URL --publisher --captions-only
+python3 spotify_transcript.py --feed RSS_URL --episode-guid GUID
+```
+
+On Apple Silicon, publisher mode can also transcribe a public audio enclosure locally when captions are unavailable. Install ffmpeg and MLX Whisper and cache the model once.
 
 ```sh
 brew install ffmpeg
@@ -19,55 +46,13 @@ uv tool update-shell
 uvx --from huggingface_hub hf download mlx-community/whisper-large-v3-turbo
 ```
 
-Open a new terminal and run the usual episode command. The speech engine and its roughly 1.6 GB model are optional. The fetcher checks the Hugging Face cache or a local model directory supplied via `SPOTIFY_TRANSCRIPT_MLX_MODEL`. It downloads the show's public RSS audio to a temporary directory and runs recognition offline. The temporary audio is removed after processing. Generated files have `(local transcription)` in the filename. Check names and technical terms against the audio. Use `--captions-only` to skip recognition. [MLX Whisper](https://pypi.org/project/mlx-whisper/) · [Model](https://huggingface.co/mlx-community/whisper-large-v3-turbo)
-
-## Quick start (double-click)
-
-1. Download this repository (green *Code* button, *Download ZIP*) and unzip it.
-2. Double-click the launcher for your system:
-   - macOS: `Spotify Transcript.command` (if macOS refuses to open it, right-click, *Open*, or run `chmod +x "Spotify Transcript.command"` once)
-   - Windows: `Spotify Transcript.bat`
-   - Linux: `spotify-transcript.sh`
-3. A terminal window opens and asks you, in order:
-   - the episode links (paste one per line, empty line to start)
-   - where to save (default: your Downloads folder)
-   - the format (`md` Markdown, `txt` plain text, `srt` subtitles, `json` raw data)
-4. The transcript lands in the folder you chose, named `Show - Episode.md`.
-
-Your folder and format are remembered for next time.
-
-## Command line
-
-```
-python3 spotify_transcript.py URL [URL ...]           # save to Downloads (or the remembered folder) as Markdown
-python3 spotify_transcript.py URL -o ~/Desktop -f srt # choose folder and format
-python3 spotify_transcript.py URL -t                  # add [m:ss] timestamps to each paragraph
-python3 spotify_transcript.py URL --feed RSS_URL      # use the publisher’s feed directly
-python3 spotify_transcript.py --feed RSS_URL --episode-guid GUID  # use its exact item GUID without Spotify
-python3 spotify_transcript.py --forget                # delete the remembered login and settings
-```
-
-Links may be `https://open.spotify.com/episode/ID`, `spotify:episode:ID`, or just the 22 character id. If a show has changed names, has duplicate titles on the same day, or is missing from the catalog, use the RSS URL and item GUID form.
-
-Exit codes: `0` success, `1` error, `2` at least one episode had no transcript.
-
-## Output
-
-**Markdown and plain text** include the episode and show title and group cues into paragraphs. Use `-t` for timestamps. Markdown also links to the publisher’s original captions.
-
-**SRT** retains the published start and end time of each cue. **JSON** contains the cue text, timing in milliseconds, language when supplied and the original caption URL. The legacy Spotify fallback keeps its original output format, including any chapter, speaker or word-level timing data supplied by Spotify.
+Generated files include `(local transcription)` in the filename. To use an existing local model directory, set `SPOTIFY_TRANSCRIPT_MLX_MODEL`. Use `--captions-only` with publisher mode to skip local recognition.
 
 ## Tests
 
-```
+```sh
 python3 -m unittest discover -s tests -v
 ```
-
-The offline tests exercise feed discovery, episode matching, interactive entry, caption formats, timing and legacy rendering.
-
-## Notes
-
-The command contacts Spotify for public episode metadata, Apple Podcasts to discover a feed, and the publisher to read its feed and captions. Providing both the feed and the GUID skips catalog requests. The optional legacy authenticated fallback can fail if Spotify changes its private endpoints. Transcripts belong to the podcast’s rights holders.
 
 ## License
 

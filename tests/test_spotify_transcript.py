@@ -40,27 +40,6 @@ class ParseTests(unittest.TestCase):
             with self.assertRaises(st.SpotifyError):
                 st.parse_episode_id(s)
 
-    def test_cookie_validation(self):
-        v = "A" * 60
-        self.assertEqual(st.validate_cookie("sp_dc=" + v), v)
-        self.assertEqual(st.validate_cookie("  " + v + " "), v)
-        with self.assertRaises(st.SpotifyError):
-            st.validate_cookie("short")
-
-
-class TotpTests(unittest.TestCase):
-    def test_known_vector(self):
-        # Fixed timestamp, bundled v61 secret: value observed to be accepted by Spotify's token endpoint
-        # when this test was written (2026-09-05). Guards against accidental changes to the algorithm.
-        code = st.totp(1788617364, st.BUNDLED_SECRETS[61])
-        self.assertRegex(code, r"^\d{6}$")
-        self.assertEqual(code, st.totp(1788617364 + 29 - (1788617364 % 30), st.BUNDLED_SECRETS[61]))
-        self.assertNotEqual(code, st.totp(1788617364 + 30, st.BUNDLED_SECRETS[61]))
-
-    def test_transform_is_deterministic(self):
-        self.assertEqual(st.totp(0, [1, 2, 3]), st.totp(29, [1, 2, 3]))
-
-
 class RenderTests(unittest.TestCase):
     def test_events(self):
         kinds = [k for k, _, _ in st.iter_events(FIXTURE)]
@@ -127,7 +106,7 @@ class CliTests(unittest.TestCase):
              patch.object(st, "CONFIG_FILE", os.path.join(folder, "prefs")), \
              patch.object(st, "CACHE_FILE", os.path.join(folder, "cache")), \
              patch.dict(os.environ, {"SPOTIFY_SP_DC": ""}):
-            self.assertEqual(st.main([EP, "-o", folder]), 1)
+            self.assertEqual(st.main(["--publisher", EP, "-o", folder]), 1)
 
 
 if __name__ == "__main__":
