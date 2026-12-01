@@ -3,31 +3,24 @@
 Spotify Transcript Fetcher
 ==========================
 
-Download the transcript of any Spotify podcast episode as Markdown, plain text,
-SRT subtitles, or raw JSON. Uses Spotify's own transcript (the one the app shows
-under "Transcript" but will not let you copy). No AI, no third-party services,
-Python standard library only.
+Save podcast transcripts as Markdown, plain text, SRT subtitles, or JSON.
+Public publisher captions can be retrieved without a Spotify login.
 
-Double-click the launcher (or run with no arguments) for an interactive session.
-Or use it from the command line:
+Double-click the launcher or run:
 
-    python3 spotify_transcript.py https://open.spotify.com/episode/XXXXXXXXXXXXXXXXXXXXXX
-    python3 spotify_transcript.py URL URL2 -o ~/Desktop -f srt
-    python3 spotify_transcript.py URL --cookie <your sp_dc cookie>
-
-A Spotify login is required (free account is fine). The script needs the
-``sp_dc`` cookie of a logged-in browser session. It can read it from your
-browser automatically when yt-dlp is installed, otherwise you paste it once
-and it is remembered.
+    python3 spotify_transcript.py URL -o ~/Downloads
+    python3 spotify_transcript.py --feed RSS_URL --episode-guid GUID
 
 Repository: https://github.com/glebo309/spotify-transcript
 License: MIT
 """
 import argparse
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import getpass
 import hashlib
 import hmac
+import html
 import http.cookiejar
 import json
 import os
@@ -41,7 +34,10 @@ import time
 import urllib.error
 import urllib.request
 
-__version__ = "1.0.0"
+from urllib.parse import urlencode, urljoin, urlsplit
+import xml.etree.ElementTree as ET
+
+__version__ = "1.1.0"
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "spotify-transcript")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -266,6 +262,140 @@ def fetch_episode_meta(ep_id):
             "release_date": iso or None, "duration_ms": ms}
 
 
+# ---------------------------------------------------------------- publisher RSS captions
+
+
+TRANSCRIPT = "{https://podcastindex.org/namespace/1.0}transcript"
+TIMING = re.compile(r"^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})$")
+
+
+class PublisherError(ValueError):
+    pass
+
+
+def read_public(url):
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise PublisherError("Expected a public HTTP(S) URL.")
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "SpotifyTranscriptFetcher/1.1"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            limit = 32 * 1024 * 1024
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise PublisherError("Publisher response exceeds 32 MiB.")
+        return data
+    except (OSError, ValueError) as exc:
+        raise PublisherError("Could not read {}: {}".format(parts.hostname, exc)) from exc
+
+
+def normalized(value):
+    return " ".join((value or "").split()).casefold()
+
+
+def discover_feed(show):
+    query = urlencode({"media": "podcast", "entity": "podcast", "term": show, "limit": 25})
+    try:
+        results = json.loads(read_public("https://itunes.apple.com/search?" + query))["results"]
+        urls = {row["feedUrl"] for row in results if row.get("feedUrl")
+                and normalized(row.get("collectionName")) == normalized(show)}
+    except (ValueError, TypeError, KeyError) as exc:
+        raise PublisherError("Could not look up the show in Apple Podcasts. Try --feed URL.") from exc
+    if len(urls) != 1:
+        raise PublisherError("Could not identify one feed for this show. Supply its RSS URL with --feed.")
+    return urls.pop()
+
+
+def release_day(item):
+    try:
+        date = parsedate_to_datetime(item.findtext("pubDate", ""))
+        if date.tzinfo is not None:
+            date = date.astimezone(dt.timezone.utc)
+        return date.date().isoformat()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def milliseconds(stamp):
+    match = TIMING.fullmatch(stamp)
+    if not match:
+        raise PublisherError("Invalid subtitle timestamp.")
+    hours, minutes, seconds, ms = (int(v or 0) for v in match.groups())
+    if minutes > 59 or seconds > 59:
+        raise PublisherError("Invalid subtitle timestamp.")
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + ms
+
+
+def caption_sections(data):
+    text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    sections = []
+    for block in re.split(r"\n[ \t]*\n", text.strip()):
+        lines = block.strip().splitlines()
+        if not lines or lines[0].split(maxsplit=1)[0] in ("WEBVTT", "NOTE", "STYLE", "REGION"):
+            continue
+        if "-->" not in lines[0]:
+            lines = lines[1:]  # Optional cue identifier.
+        if not lines or "-->" not in lines[0]:
+            raise PublisherError("Malformed subtitle cue.")
+        bounds = lines[0].split("-->", 1)
+        end_token = bounds[1].strip().split()
+        if not end_token:
+            raise PublisherError("Missing subtitle end time.")
+        start = milliseconds(bounds[0].strip())
+        end = milliseconds(end_token[0])
+        if end <= start:
+            raise PublisherError("Invalid subtitle interval.")
+        content = " ".join(line.strip() for line in lines[1:]).strip()
+        content = re.sub(r"<v(?:\.[^ >]+)*\s+([^>]+)>", r"\1: ", content)
+        content = html.unescape(re.sub(r"<[^>]*>", "", content)).strip()
+        if content:
+            sections.append({"startMs": start, "endMs": end, "text": {"sentence": {"text": content}}})
+    if not sections:
+        raise PublisherError("The subtitle file contains no cues.")
+    return sections
+
+
+def from_feed(meta, feed_url=None, guid=None):
+    if not guid and not all(meta.get(key) for key in ("show", "name", "release_date")):
+        raise PublisherError("Spotify episode metadata unavailable. Use --feed URL --episode-guid GUID.")
+    url = feed_url or discover_feed(meta["show"])
+    try:
+        channel = ET.fromstring(read_public(url)).find("channel")
+    except ET.ParseError as exc:
+        raise PublisherError("The publisher feed is not valid RSS XML.") from exc
+    if channel is None:
+        raise PublisherError("The feed contains no RSS channel.")
+    show = channel.findtext("title")
+    items = channel.findall("item")
+    if guid:
+        matches = [item for item in items if item.findtext("guid") == guid]
+    else:
+        if normalized(show) != normalized(meta["show"]):
+            raise PublisherError("The feed show title differs from the Spotify show.")
+        matches = [item for item in items if normalized(item.findtext("title")) == normalized(meta["name"])
+                   and release_day(item) == meta["release_date"]]
+    if len(matches) != 1:
+        raise PublisherError("Found {} matching RSS episodes. Use --feed URL --episode-guid GUID.".format(len(matches)))
+    episode = matches[0]
+    metadata = dict(meta, name=episode.findtext("title") or guid, show=show,
+                    release_date=release_day(episode))
+    last_error = None
+    for tag in episode.findall(TRANSCRIPT):
+        mime = tag.get("type", "").split(";", 1)[0].strip().lower()
+        if not tag.get("url") or mime not in ("text/vtt", "application/x-subrip", "application/srt", "text/srt"):
+            continue
+        source = urljoin(url, tag.get("url"))
+        try:
+            sections = caption_sections(read_public(source))
+        except (PublisherError, UnicodeError) as exc:
+            last_error = exc
+            continue
+        return {"section": sections, "source": source, "language": tag.get("language") or channel.findtext("language")}, metadata
+    if last_error:
+        raise PublisherError("Could not read the published subtitles: {}".format(last_error))
+    return None, metadata
+
+
 # ---------------------------------------------------------------- transcript model
 
 
@@ -336,7 +466,7 @@ def paragraphs(tr, max_chars=700):
 def render_md(tr, meta, ep_id, timestamps):
     title = meta.get("name") or tr.get("episodeName") or ep_id
     show = meta.get("show") or tr.get("showName") or ""
-    url = "https://open.spotify.com/episode/" + ep_id
+    url = "https://open.spotify.com/episode/" + ep_id if ep_id else tr["source"]
     out = ["# " + title, ""]
     if show:
         out.append("**Show:** " + show)
@@ -344,8 +474,9 @@ def render_md(tr, meta, ep_id, timestamps):
         out.append("**Date:** " + meta["release_date"])
     if meta.get("duration_ms"):
         out.append("**Duration:** " + fmt_clock(meta["duration_ms"]))
-    out += ["**URL:** " + url, "",
-            "Transcript generated automatically by Spotify. Accuracy may vary.", "", "---", ""]
+    credit = ("Publisher transcript: " + tr["source"] if tr.get("source") else
+              "Transcript generated automatically by Spotify. Accuracy may vary.")
+    out += ["**URL:** " + url, "", credit, "", "---", ""]
     for item in paragraphs(tr):
         if item[0] == "chapter":
             out += ["## " + item[1], ""]
@@ -361,7 +492,8 @@ def render_md(tr, meta, ep_id, timestamps):
 def render_txt(tr, meta, ep_id, timestamps):
     title = meta.get("name") or tr.get("episodeName") or ep_id
     show = meta.get("show") or tr.get("showName") or ""
-    out = [title, (show + " | " if show else "") + "https://open.spotify.com/episode/" + ep_id, ""]
+    url = "https://open.spotify.com/episode/" + ep_id if ep_id else tr["source"]
+    out = [title, (show + " | " if show else "") + url, ""]
     for item in paragraphs(tr):
         if item[0] == "chapter":
             out += ["", item[1].upper(), ""]
@@ -375,6 +507,13 @@ def render_txt(tr, meta, ep_id, timestamps):
 
 
 def render_srt(tr, meta, ep_id, timestamps=False):
+    if tr.get("source"):
+        out = []
+        for index, cue in enumerate(tr["section"], 1):
+            out += [str(index), "{} --> {}".format(fmt_clock(cue["startMs"], srt=True),
+                                                    fmt_clock(cue["endMs"], srt=True)),
+                    cue["text"]["sentence"]["text"], ""]
+        return "\n".join(out)
     events = [(ms, text, kind) for kind, ms, text in iter_events(tr)]
     sentences = []
     speaker = None
@@ -413,8 +552,7 @@ def unique_path(path):
 # ---------------------------------------------------------------- top-level fetch
 
 
-def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache):
-    ep_id = parse_episode_id(ep_input)
+def spotify_transcript(ep_id, sp_dc, cache):
     token = get_token(sp_dc, cache)
     try:
         tr = fetch_transcript(token, ep_id)
@@ -423,12 +561,27 @@ def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache):
             raise
         token = get_token(sp_dc, cache, force=True)
         tr = fetch_transcript(token, ep_id)
-    meta = fetch_episode_meta(ep_id)
+    return tr
+
+
+def fetch_episode(ep_input, sp_dc, out_dir, fmt, timestamps, cache, feed=None, guid=None):
+    ep_id = None if guid else parse_episode_id(ep_input)
+    meta = fetch_episode_meta(ep_id) if ep_id else {}
+    try:
+        tr, meta = from_feed(meta, feed, guid)
+    except PublisherError as exc:
+        if feed or not sp_dc:
+            raise SpotifyError(str(exc)) from exc
+        tr = None
+    reason = "No WebVTT or SRT transcript is published in this episode's RSS entry"
+    if tr is None and sp_dc and not feed:
+        tr = spotify_transcript(ep_id, sp_dc, cache)
+        reason = "No transcript available from the publisher or Spotify"
     title = meta.get("name") or (tr or {}).get("episodeName") or ep_id
     show = meta.get("show") or (tr or {}).get("showName") or ""
     if tr is None:
         return {"ok": False, "title": title, "show": show,
-                "reason": "Spotify has no transcript for this episode"}
+                "reason": reason}
     if fmt == "json":
         content = json.dumps(tr, ensure_ascii=False, indent=1)
     else:
@@ -488,25 +641,25 @@ def interactive_login(config):
 def run_interactive(args):
     print("=" * 60)
     print("  Spotify Transcript Fetcher v{}".format(__version__))
-    print("  Saves Spotify's own episode transcripts as md / txt / srt / json")
+    print("  Saves episode transcripts as md / txt / srt / json")
     print("=" * 60)
     config = load_json(CONFIG_FILE, {})
     cache = load_json(CACHE_FILE, {})
 
     sp_dc = config.get("sp_dc")
-    if args.login or not sp_dc:
+    if args.login:
         sp_dc = interactive_login(config)
         try:
             get_token(sp_dc, cache, force=True)
         except SpotifyError as e:
-            print("\nLogin check failed: {}".format(e))
-            input("Press Enter to close.")
-            return 1
-        print("  Login OK.")
-        if ask("Remember this login on this computer? (y/n)", "y").lower().startswith("y"):
-            config["sp_dc"] = sp_dc
-            save_json(CONFIG_FILE, config)
-            print("  Saved to {} (readable only by you).".format(CONFIG_FILE))
+            print("\nLogin check failed: {}. Continuing with publisher transcripts.".format(e))
+            sp_dc = None
+        else:
+            print("  Login OK.")
+            if ask("Remember this login on this computer? (y/n)", "y").lower().startswith("y"):
+                config["sp_dc"] = sp_dc
+                save_json(CONFIG_FILE, config)
+                print("  Saved to {} (readable only by you).".format(CONFIG_FILE))
 
     print()
     print("Paste Spotify episode links, one per line. Empty line to start downloading.")
@@ -537,20 +690,20 @@ def run_interactive(args):
         fmt = "md"
     timestamps = fmt in ("md", "txt") and ask("Add [m:ss] timestamps to each paragraph? (y/n)", "n").lower().startswith("y")
     config["out_dir"], config["format"] = out_dir, fmt
-    if config.get("sp_dc"):
-        save_json(CONFIG_FILE, config)
+    save_json(CONFIG_FILE, config)
 
     print()
     failures = 0
     for link in links:
         try:
-            r = fetch_episode(link, sp_dc, out_dir, fmt, timestamps, cache)
+            r = fetch_episode(link, sp_dc, out_dir, fmt, timestamps, cache, feed=args.feed)
         except SpotifyError as e:
             failures += 1
             print("FAILED  {}\n        {}".format(link, e))
             continue
         finally:
-            save_json(CACHE_FILE, cache)
+            if cache:
+                save_json(CACHE_FILE, cache)
         if r["ok"]:
             print("SAVED   {}".format(r["path"]))
             print("        {} | {} | {} words".format(r["show"], r.get("duration") or "?", r["words"]))
@@ -574,6 +727,8 @@ def main(argv=None):
     ap.add_argument("-o", "--out", help="output folder (default: ~/Downloads, or the remembered folder)")
     ap.add_argument("-f", "--format", choices=FORMATS, help="md (default), txt, srt or json")
     ap.add_argument("-t", "--timestamps", action="store_true", help="prefix paragraphs with [m:ss] (md/txt)")
+    ap.add_argument("--feed", help="publisher RSS URL (otherwise discover the show via Apple Podcasts)")
+    ap.add_argument("--episode-guid", help="select this exact RSS item GUID with --feed instead of a Spotify link")
     ap.add_argument("--cookie", help="sp_dc cookie value (otherwise the remembered one is used)")
     ap.add_argument("--browser", choices=BROWSERS, help="read the sp_dc cookie from this browser (needs yt-dlp)")
     ap.add_argument("--login", action="store_true", help="interactive: ask for the login again")
@@ -590,7 +745,9 @@ def main(argv=None):
         print("Forgot login and settings.")
         return 0
 
-    if not args.episodes:
+    if args.episode_guid and (not args.feed or args.episodes):
+        ap.error("--episode-guid requires --feed and takes the place of a Spotify episode link")
+    if not args.episodes and not args.episode_guid:
         return run_interactive(args)
 
     config = load_json(CONFIG_FILE, {})
@@ -607,7 +764,7 @@ def main(argv=None):
         elif os.environ.get("SPOTIFY_SP_DC"):
             sp_dc = validate_cookie(os.environ["SPOTIFY_SP_DC"])
         else:
-            raise SpotifyError("no login. Pass --cookie SP_DC, --browser NAME, or run once without arguments to set it up.")
+            sp_dc = None
     except SpotifyError as e:
         print("ERROR: {}".format(e), file=sys.stderr)
         return 1
@@ -616,15 +773,16 @@ def main(argv=None):
     os.makedirs(out_dir, exist_ok=True)
     fmt = args.format or config.get("format") or "md"
     rc = 0
-    for link in args.episodes:
+    for link in args.episodes or [args.episode_guid]:
         try:
-            r = fetch_episode(link, sp_dc, out_dir, fmt, args.timestamps, cache)
+            r = fetch_episode(link, sp_dc, out_dir, fmt, args.timestamps, cache, args.feed, args.episode_guid)
         except SpotifyError as e:
             print("ERROR: {}: {}".format(link, e), file=sys.stderr)
             rc = 1
             continue
         finally:
-            save_json(CACHE_FILE, cache)
+            if cache:
+                save_json(CACHE_FILE, cache)
         if r["ok"]:
             print("Saved: {}".format(r["path"]))
             print("  {} | {} | {} words | {}".format(r["show"], r.get("duration") or "?", r["words"], r.get("language") or "?"))

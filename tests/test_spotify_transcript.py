@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spotify_transcript as st  # noqa: E402
@@ -121,16 +122,12 @@ class CliTests(unittest.TestCase):
             st.main(["--version"])
         self.assertEqual(cm.exception.code, 0)
 
-    def test_no_login_message(self):
-        env = os.environ.pop("SPOTIFY_SP_DC", None)
-        real = st.CONFIG_FILE
-        st.CONFIG_FILE = "/nonexistent/config.json"
-        try:
-            self.assertEqual(st.main([EP, "-o", tempfile.gettempdir()]), 1)
-        finally:
-            st.CONFIG_FILE = real
-            if env:
-                os.environ["SPOTIFY_SP_DC"] = env
+    def test_missing_public_metadata_fails_without_login(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(st, "fetch_episode_meta", return_value={}), \
+             patch.object(st, "CONFIG_FILE", os.path.join(folder, "prefs")), \
+             patch.object(st, "CACHE_FILE", os.path.join(folder, "cache")), \
+             patch.dict(os.environ, {"SPOTIFY_SP_DC": ""}):
+            self.assertEqual(st.main([EP, "-o", folder]), 1)
 
 
 if __name__ == "__main__":
